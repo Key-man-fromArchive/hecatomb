@@ -1,63 +1,99 @@
-# Hecatomb DB 재빌드 (db_build)
+# Hecatomb DB 재빌드 & 자동 업데이트 (db_build)
 
-Hecatomb 의 참조 DB는 원본 저장소에 빌드 스크립트 없이 **미리 빌드된 결과물만 S3로 배포**됩니다.
+Hecatomb 의 참조 DB는 원본 저장소에 빌드 스크립트 없이 **미리 빌드된 결과물만 S3로 배포**되며,
 그 S3 원본은 **2021-09-20** 빌드 이후 갱신되지 않았습니다. 이 디렉토리는 동일한 DB를
-**최신 공개 서열로 직접 재빌드**하기 위한 스크립트와 문서를 담습니다.
+**최신 공개 서열로 직접 재빌드**하고, **주기적으로 자동 업데이트**하기 위한 도구 모음입니다.
 
-## 배경: DB 구성 (역공학 결과)
+## 구성
 
-| DB | 소스 | 빌드 방식 | taxID 매핑 |
-|----|------|-----------|-----------|
+```
+db_build/
+├── common.sh                     # 공통 함수(경로탐지/배치/백업/버전기록)
+├── update_all_databases.sh       # 통합 오케스트레이터 (빌드→검증→배치)
+├── setup_schedule.sh             # cron 주기 실행 등록/해제
+├── virus_primary_aa/             # ✅ 검증·배치 완료
+│   ├── build_virus_primary_aa.sh
+│   └── validate_roundtrip.sh
+├── virus_primary_nt/
+│   ├── build_virus_primary_nt.sh
+│   └── validate_nt.sh
+├── virus_secondary_aa/
+│   └── build_virus_secondary_aa.sh
+└── virus_secondary_nt/
+    └── build_virus_secondary_nt.sh
+```
+
+## DB별 빌드 방식 (역공학 결과)
+
+| DB | 소스 | 빌드 방식 | taxID |
+|----|------|-----------|-------|
 | `virus_primary_aa`   | UniProtKB Viruses 단백질 | linclust 99% 대표서열 | `createtaxdb`(헤더 `OX=`) |
-| `virus_secondary_aa` | UniRef50 + virus       | createdb + createtaxdb (LCA용 taxdump 번들) | `sequenceDB_mapping` + `*.dmp` |
-| `virus_primary_nt`   | GenBank virus 클러스터  | createdb (`--search-type 3`) | 헤더 `tid\|taxid\|` |
-| `virus_secondary_nt` | GenBank virus 클러스터  | createdb                | 헤더 `tid\|taxid\|` |
+| `virus_secondary_aa` | UniRef50 + virus       | 헤더 OX= 변환, 클러스터 없음 | `createtaxdb`(헤더 `OX=`) + `*.dmp` |
+| `virus_primary_nt`   | NCBI Virus genome      | tid\| 헤더 + linclust 100% | 헤더 `tid\|taxid\|` |
+| `virus_secondary_nt` | RefSeq host/dietary genome | tid\| 헤더 + linclust 100% | 헤더 `tid\|taxid\|` |
 
 ## ⚠️ 절대 깨면 안 되는 호환성 규약
 
 hecatomb 본체 파싱이 **하드코딩으로 가정**하는 포맷. 재빌드 시 반드시 유지:
 
-1. **AA 헤더 = UniProt 원형**: `db|accession|entry_name desc OS=.. OX=<taxid> GN=.. PE=.. SV=..`
-   - `scripts/aaBigtable.py:66` : `re.sub(r".*\||[a-zA-Z]+=.*", "", theader)` 가 이 포맷에 의존
-   - taxID는 헤더 `OX=` 에서 mmseqs `createtaxdb` 가 추출 → `sequenceDB_mapping`
-2. **NT 헤더 = `tid|<NCBI_taxid>|<accession> description`**
-   - `rules/annotation/read_annotation.smk:283-285` : `sed 's/tid|//' | sed 's/|.*//'` 로 taxID 추출
-   - `rules/annotation/contig_annotation.smk:78` 도 동일 가정
-3. **AA secondary DB**: `sequenceDB_mapping` + 번들 `*.dmp` 5종 필수 (`--lca-mode 2` 내장 LCA)
-4. **bigtable 32컬럼 고정**, ICTV Baltimore 분류는 `family` 컬럼명으로 조회
-5. 최종 lineage는 표준 taxonkit 이 아닌 **`taxonkit reformat2`(커스텀 포크)** 사용
+1. **AA 헤더 = UniProt 원형**: `db|accession|entry desc OS=.. OX=<taxid> ..`
+   - `scripts/aaBigtable.py:66` : `re.sub(r".*\||[a-zA-Z]+=.*", "", theader)`
+   - taxID는 헤더 `OX=` → mmseqs `createtaxdb` → `sequenceDB_mapping`
+2. **NT 헤더 = `tid|<taxid>|<accession> desc`**
+   - `rules/annotation/read_annotation.smk:283-285` : `sed 's/tid|//' | sed 's/|.*//'`
+3. **AA secondary**: `sequenceDB_mapping` + 번들 `*.dmp` 필수 (`--lca-mode 2` 내장 LCA)
+4. 최종 lineage는 `taxonkit reformat2`(커스텀 포크) 사용
+
+## 사용법
+
+### 사전 준비 (빌드 도구 env)
+```bash
+mamba create -y -n hecatomb-dbbuild -c conda-forge -c bioconda \
+  ncbi-datasets-cli taxonkit seqkit pigz
+# mmseqs 는 hecatomb env 의 검증된 바이너리를 사용(PATH 우선)
+```
+
+### 전체 업데이트 (권장 진입점)
+```bash
+conda activate hecatomb-dbbuild
+export PATH="$(conda info --base)/envs/hecatomb/bin:$PATH"   # 검증된 mmseqs
+
+# 전체 DB 빌드 → 검증 → 배치(기존본 자동 백업)
+./update_all_databases.sh --threads 24
+
+# 특정 DB만
+./update_all_databases.sh --threads 24 virus_primary_nt
+
+# 빌드/검증만, 배치 안 함
+./update_all_databases.sh --threads 24 --no-deploy
+```
+
+### 개별 빌드
+```bash
+THREADS=24 OUTDIR=/path/out WORKDIR=/path/work \
+  virus_primary_aa/build_virus_primary_aa.sh
+virus_primary_aa/validate_roundtrip.sh /path/out/sequenceDB
+```
+
+### 주기적 자동 업데이트 (cron)
+```bash
+./setup_schedule.sh install --cron "0 3 1 * *" --threads 24   # 매월 1일 03:00
+./setup_schedule.sh status
+./setup_schedule.sh remove
+```
+
+## 배치·백업·버전
+
+- 배치 시 기존 DB는 `<name>.bak.YYYYMMDD` 로 자동 백업 → 문제 시 즉시 롤백
+- 각 DB 디렉토리에 `DB_BUILD_INFO.txt`(빌드일/소스/서열수) 기록
+- DB 루트에 `DB_VERSION.txt` 통합 요약 갱신
 
 ## 진행 현황
 
-- [x] `virus_primary_aa` — 빌드 스크립트 + 검증 스크립트 (이 디렉토리)
-- [ ] `virus_secondary_aa`
-- [ ] `virus_primary_nt`
-- [ ] `virus_secondary_nt`
+- [x] `virus_primary_aa` — 재빌드·검증·배치 완료 (1.84M → **2.28M** 서열)
+- [~] `virus_primary_nt` — 빌드 스크립트 + 소규모 검증
+- [~] `virus_secondary_aa` — 빌드 스크립트 (UniRef50 ~12.7GB, 대용량)
+- [~] `virus_secondary_nt` — 빌드 스크립트 (host/dietary, best-effort)
 
-## 사용법 (virus_primary_aa)
-
-```bash
-conda activate hecatomb        # mmseqs 15+, curl 필요
-cd db_build/virus_primary_aa
-
-# 1) 빌드 (UniProt 다운로드 → 99% 클러스터 → taxdb)
-THREADS=16 ./build_virus_primary_aa.sh
-
-# 2) 호환성 검증 (전체 파이프라인 없이 핵심 의존성만 확인)
-./validate_roundtrip.sh ./virus_primary_aa/sequenceDB
-
-# 3) 검증 통과 시, hecatomb DB 경로에 배치하거나 --custom-aa 로 지정
-#    예) hecatomb run ... --custom-aa /path/to/virus_primary_aa/sequenceDB
-```
-
-### 주요 환경변수
-
-| 변수 | 기본값 | 설명 |
-|------|--------|------|
-| `THREADS` | 8 | mmseqs 스레드 |
-| `MIN_SEQ_ID` | 0.99 | 클러스터 identity (c99) |
-| `INCLUDE_UNREVIEWED` | true | TrEMBL 포함 여부(원본 동등) |
-| `OUTDIR` / `WORKDIR` | (cwd) | 출력/중간 산출물 경로 |
-
-> 참고: TrEMBL 포함 시 UniProt 다운로드가 수 GB, 클러스터링에 수 시간/대용량 메모리가 필요할 수 있습니다.
-> 먼저 `INCLUDE_UNREVIEWED=false`(Swiss-Prot only)로 파이프라인 동작을 검증한 뒤 전체 빌드를 권장합니다.
+> 참고: UniProt/NCBI 다운로드 속도와 디스크 여유에 따라 전체 빌드에 수 시간이 걸릴 수 있습니다.
+> `virus_secondary_aa`(UniRef50)는 압축 12.7GB로 가장 무거우며 수백 GB 임시 공간이 필요합니다.
