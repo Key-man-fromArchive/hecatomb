@@ -74,6 +74,9 @@ log "원본 서열 수: $(zcat "$RAW" | grep -c '^>' || true)"
 # 2) mmseqs DB 생성
 # ---------------------------------------------------------------------------
 log "mmseqs createdb"
+# 멱등성: 이전 실행의 중간 mmseqs DB 가 남아있으면 제거 (mmseqs 는 기존 파일에 에러)
+rm -f rawDB rawDB.* rawDB_* cluDB cluDB.* cluDB_*
+rm -rf tmp_clu tmp_tax
 mmseqs createdb "$RAW" rawDB
 
 # ---------------------------------------------------------------------------
@@ -84,20 +87,55 @@ mmseqs linclust rawDB cluDB tmp_clu \
     --min-seq-id "$MIN_SEQ_ID" -c "$COV" --cov-mode "$COV_MODE" \
     --threads "$THREADS"
 
-log "mmseqs createsubdb (클러스터 대표서열 -> sequenceDB)"
-# cluDB 의 키는 각 클러스터의 대표 서열 idx 이다 => 대표서열 subdb 추출
-mmseqs createsubdb cluDB rawDB "$OUTDIR/sequenceDB"
-# 헤더 DB 도 동일 키로 추출
-mmseqs createsubdb cluDB rawDB_h "$OUTDIR/sequenceDB_h" 2>/dev/null || \
-    mmseqs createsubdb cluDB rawDB "$OUTDIR/sequenceDB" --subdb-mode 1
+log "클러스터 대표서열 추출 -> FASTA -> 새 createdb"
+# createsubdb 로 만든 subset 은 .lookup 이 불완전하다.
+# 대표서열을 FASTA 로 뽑은 뒤 새로 createdb 하면 lookup/헤더가 온전히 생성된다.
+mmseqs createsubdb cluDB rawDB repDB
+mmseqs convert2fasta repDB rep.fasta          # UniProt 원형 헤더 보존
+rm -f "$OUTDIR"/sequenceDB "$OUTDIR"/sequenceDB.* "$OUTDIR"/sequenceDB_*
+mmseqs createdb rep.fasta "$OUTDIR/sequenceDB"
 log "대표서열 수: $(wc -l < "$OUTDIR/sequenceDB.index")"
 
 # ---------------------------------------------------------------------------
 # 4) taxID 매핑 + NCBI taxonomy dump 번들 (sequenceDB_mapping, *.dmp)
-#    mmseqs 가 UniProt 헤더의 OX= 에서 taxID 를 추출한다.
+#    UniProt 헤더의 OX=<taxid> 를 직접 파싱해 accession->taxid 매핑 파일을
+#    만들어 제공한다.
+#    (createtaxdb 기본 동작은 UniProt idmapping.dat.gz 수십 GB 를 받아
+#     accession->taxid 를 매핑하므로, 이를 회피하기 위함)
 # ---------------------------------------------------------------------------
-log "mmseqs createtaxdb (NCBI taxdump 자동 수신 + OX= 기반 매핑)"
-mmseqs createtaxdb "$OUTDIR/sequenceDB" tmp_tax --threads "$THREADS"
+# 4a) NCBI taxdump 준비 (없으면 다운로드)
+TAXDUMP_DIR="$WORKDIR/ncbi_taxdump"
+if [[ -s "$TAXDUMP_DIR/nodes.dmp" ]]; then
+    log "기존 NCBI taxdump 재사용: $TAXDUMP_DIR"
+else
+    log "NCBI taxdump 다운로드"
+    mkdir -p "$TAXDUMP_DIR"
+    curl -fsSL --retry 5 --retry-delay 10 \
+        "https://ftp.ncbi.nih.gov/pub/taxonomy/taxdump.tar.gz" -o taxdump.tar.gz
+    tar xzf taxdump.tar.gz -C "$TAXDUMP_DIR"
+fi
+
+# 4b) 대표서열 헤더의 OX= 에서 accession<TAB>taxid 매핑 생성
+#     lookup 식별자(= UniProt accession, 'db|ACC|ENTRY' 의 ACC)와 매칭되어야 함
+log "헤더 OX= 파싱 -> accession->taxid 매핑 생성"
+grep '^>' rep.fasta | awk '
+{
+    split(substr($1,2), a, "|");          # ">db|ACC|ENTRY" -> a[2]=ACC (파이프 없으면 a[1])
+    acc = (length(a) >= 2 ? a[2] : a[1]);
+    tax = "";
+    if (match($0, /OX=[0-9]+/)) tax = substr($0, RSTART+3, RLENGTH-3);
+    if (acc != "" && tax != "") print acc "\t" tax;
+}' > acc2taxid.tsv
+log "  매핑 행 수: $(wc -l < acc2taxid.tsv) / 대표서열 $(wc -l < "$OUTDIR/sequenceDB.index")"
+
+# 4c) createtaxdb: 사전 준비한 taxdump + 매핑 파일 사용 (idmapping 다운로드 없음)
+log "mmseqs createtaxdb (--ncbi-tax-dump + --tax-mapping-file, .dmp flat 출력)"
+# --tax-db-mode 0 : 원본과 동일하게 human-readable .dmp flat 파일 생성
+mmseqs createtaxdb "$OUTDIR/sequenceDB" tmp_tax \
+    --ncbi-tax-dump "$TAXDUMP_DIR" \
+    --tax-mapping-file acc2taxid.tsv \
+    --tax-db-mode 0 \
+    --threads "$THREADS"
 
 # ---------------------------------------------------------------------------
 # 5) source 표식 파일 (원본 포맷: "0\t<원본파일명>")
@@ -123,8 +161,7 @@ done
 [[ "$missing" -eq 0 ]] || { echo "ERROR: 누락 파일 ${missing}개" >&2; exit 1; }
 
 log "헤더 포맷 샘플 (UniProt 원형 유지 확인):"
-mmseqs prefixid "$OUTDIR/sequenceDB_h" /dev/stdout 2>/dev/null | head -3 || \
-    strings "$OUTDIR/sequenceDB_h" | head -3
+{ grep '^>' rep.fasta | head -3 || true; } 2>/dev/null
 
 log "완료. 검증용 소규모 테스트는 ../validate_roundtrip.sh 참고."
 log "정상 확인 후 중간 산출물 삭제 가능: rm -rf '$WORKDIR'"
