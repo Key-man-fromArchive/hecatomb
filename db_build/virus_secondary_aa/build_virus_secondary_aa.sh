@@ -43,8 +43,16 @@ UNIREF="uniref50.fasta.gz"
 if [[ -s "$UNIREF" ]]; then
     log "이미 받은 UniRef50 사용: $UNIREF"
 else
-    log "UniRef50 다운로드 (~12.7GB, 시간 소요)"
-    curl -fSL --retry 5 --retry-delay 15 -C - "$UNIREF50_URL" -o "${UNIREF}.part"
+    log "UniRef50 다운로드 (~12.7GB, HTTP/1.1 + 이어받기 재시도)"
+    # HTTP/2 stream error 회피(--http1.1) + 끊겨도 이어받기(-C -) 반복
+    ok=0
+    for attempt in $(seq 1 10); do
+        if curl -fSL --http1.1 --retry 5 --retry-delay 15 -C - "$UNIREF50_URL" -o "${UNIREF}.part"; then
+            ok=1; break
+        fi
+        warn "UniRef50 다운로드 시도 $attempt 끊김 -> 이어받기 재시도"; sleep 20
+    done
+    [[ "$ok" -eq 1 ]] || die "UniRef50 다운로드 실패(10회)"
     mv "${UNIREF}.part" "$UNIREF"
 fi
 
@@ -55,10 +63,17 @@ VIRUS="virus_uniprot.fasta.gz"
 if [[ -s "$VIRUS" ]]; then
     log "이미 받은 바이러스 단백질 사용: $VIRUS"
 else
-    log "UniProt 바이러스 단백질 다운로드 (taxid:$UNIPROT_TAXID)"
-    curl -fsSL --retry 5 --retry-delay 10 \
-        "https://rest.uniprot.org/uniprotkb/stream?query=(taxonomy_id:${UNIPROT_TAXID})&format=fasta&compressed=true" \
-        -o "${VIRUS}.part"
+    log "UniProt 바이러스 단백질 다운로드 (taxid:$UNIPROT_TAXID, HTTP/1.1 재시도)"
+    ok=0
+    for attempt in $(seq 1 8); do
+        if curl -fsSL --http1.1 --retry 5 --retry-delay 10 \
+            "https://rest.uniprot.org/uniprotkb/stream?query=(taxonomy_id:${UNIPROT_TAXID})&format=fasta&compressed=true" \
+            -o "${VIRUS}.part"; then
+            ok=1; break
+        fi
+        warn "바이러스 단백질 다운로드 시도 $attempt 끊김 -> 재시도"; sleep 15
+    done
+    [[ "$ok" -eq 1 ]] || die "바이러스 단백질 다운로드 실패"
     mv "${VIRUS}.part" "$VIRUS"
 fi
 

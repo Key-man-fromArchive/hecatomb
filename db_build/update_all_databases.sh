@@ -40,12 +40,13 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# DB 레지스트리:  이름 | 빌드디렉토리 | 빌드스크립트 | 검증스크립트 | hecatomb상대경로
+# DB 레지스트리: 이름 | 빌드디렉토리 | 빌드스크립트 | 검증스크립트경로($HERE기준) | hecatomb상대경로
+# 검증 스크립트는 공용이라 디렉토리 포함 경로로 지정(secondary 는 primary 의 것을 재사용)
 DBS=(
-  "virus_primary_aa|virus_primary_aa|build_virus_primary_aa.sh|validate_roundtrip.sh|aa/virus_primary_aa"
-  "virus_primary_nt|virus_primary_nt|build_virus_primary_nt.sh|validate_nt.sh|nt/virus_primary_nt"
-  "virus_secondary_aa|virus_secondary_aa|build_virus_secondary_aa.sh|validate_roundtrip.sh|aa/virus_secondary_aa"
-  "virus_secondary_nt|virus_secondary_nt|build_virus_secondary_nt.sh|validate_nt.sh|nt/virus_secondary_nt"
+  "virus_primary_aa|virus_primary_aa|build_virus_primary_aa.sh|virus_primary_aa/validate_roundtrip.sh|aa/virus_primary_aa"
+  "virus_primary_nt|virus_primary_nt|build_virus_primary_nt.sh|virus_primary_nt/validate_nt.sh|nt/virus_primary_nt"
+  "virus_secondary_aa|virus_secondary_aa|build_virus_secondary_aa.sh|virus_primary_aa/validate_roundtrip.sh|aa/virus_secondary_aa"
+  "virus_secondary_nt|virus_secondary_nt|build_virus_secondary_nt.sh|virus_primary_nt/validate_nt.sh|nt/virus_secondary_nt"
 )
 
 selected() {
@@ -65,7 +66,7 @@ for entry in "${DBS[@]}"; do
     selected "$name" || continue
 
     bscript="$HERE/$dir/$build"
-    vscript="$HERE/$dir/$validate"
+    vscript="$HERE/$validate"
     if [[ ! -x "$bscript" && ! -f "$bscript" ]]; then
         warn "[$name] 빌드 스크립트 없음($bscript) -> 건너뜀"; SUMMARY+=("$name: SKIP(no-script)"); continue
     fi
