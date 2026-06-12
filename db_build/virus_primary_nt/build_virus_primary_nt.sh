@@ -104,25 +104,39 @@ else
     log "바이러스 family 수: $NF (complete_only=$COMPLETE_ONLY)"
     [[ "$NF" -gt 0 ]] || die "family 목록이 비어있음"
 
-    DL_OPTS=(--include genome --no-progressbar)
-    [[ "$COMPLETE_ONLY" == "true" ]] && DL_OPTS+=(--complete-only)
-    : > all_genomic.fna; : > all_report.jsonl
-    fi_i=0; failed=0; empty=0
-    while read -r fam; do
-        fi_i=$((fi_i+1))
-        log "family $fi_i/$NF (taxid $fam) 다운로드"
-        if retry_run "fam$fam" bash -c "datasets download virus genome taxon $fam ${DL_OPTS[*]} --filename f.zip"; then
-            rm -rf fdl; unzip -q -o f.zip -d fdl 2>/dev/null || { empty=$((empty+1)); rm -f f.zip; continue; }
-            f=$(find fdl -name "*.fna" | head -1); r=$(find fdl -name "*.jsonl" | head -1)
-            [[ -s "$f" ]] && cat "$f" >> all_genomic.fna
-            [[ -s "$r" ]] && cat "$r" >> all_report.jsonl
-            rm -rf fdl f.zip
-        else
-            warn "family $fam 다운로드 실패 -> 건너뜀"; failed=$((failed+1))
-        fi
-    done < "$FAM"
-    [[ "$failed" -eq 0 ]] || warn "실패 family ${failed}/${NF}개 (부분 누락 가능)"
-    log "데이터 없는 family: ${empty}개"
+    # family 들은 서로 독립적이므로 병렬 다운로드(동시 PARALLEL 개)로 가속한다.
+    # 각 family 는 part_<taxid>.fna/jsonl 로 출력 후 마지막에 합친다.
+    PARALLEL="${PARALLEL:-6}"
+    DL_FLAGS="--include genome --no-progressbar"
+    [[ "$COMPLETE_ONLY" == "true" ]] && DL_FLAGS="$DL_FLAGS --complete-only"
+    export DL_FLAGS
+
+    fetch_one() {  # 단일 family 다운로드 (실패는 fetch_failures.txt 기록, 빈 데이터는 무시)
+        local fam="$1" i
+        for i in 1 2 3 4 5 6; do
+            if datasets download virus genome taxon "$fam" $DL_FLAGS --filename "z_${fam}.zip" 2>/dev/null; then
+                if unzip -q -o "z_${fam}.zip" -d "u_${fam}" 2>/dev/null; then
+                    find "u_${fam}" -name "*.fna"   -exec cat {} + >> "p_${fam}.fna"   2>/dev/null
+                    find "u_${fam}" -name "*.jsonl" -exec cat {} + >> "p_${fam}.jsonl" 2>/dev/null
+                fi
+                rm -rf "u_${fam}" "z_${fam}.zip"; return 0
+            fi
+            sleep 15
+        done
+        echo "$fam" >> fetch_failures.txt; return 0
+    }
+    export -f fetch_one
+
+    log "family 병렬 다운로드 시작 (동시 $PARALLEL, 총 $NF)"
+    rm -f p_*.fna p_*.jsonl fetch_failures.txt
+    xargs -P "$PARALLEL" -n1 -a "$FAM" bash -c 'fetch_one "$0"'
+
+    log "다운로드 완료 -> 병합"
+    cat p_*.fna   > all_genomic.fna 2>/dev/null
+    cat p_*.jsonl > all_report.jsonl 2>/dev/null
+    rm -f p_*.fna p_*.jsonl
+    nfail=$(wc -l < fetch_failures.txt 2>/dev/null || echo 0)
+    [[ "${nfail:-0}" -eq 0 ]] || warn "실패 family ${nfail}개 (fetch_failures.txt, 부분 누락 가능)"
     FNA="all_genomic.fna"; REPORT="all_report.jsonl"
 fi
 

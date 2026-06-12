@@ -49,8 +49,9 @@ case "$ACTION" in
     install)
         [[ -f "$UPDATER" ]] || { echo "ERROR: $UPDATER 없음" >&2; exit 1; }
         line="$(build_cron_line)"
-        # 기존 마커 제거 후 추가
-        ( crontab -l 2>/dev/null | grep -v "$MARKER" ; echo "$line" ) | crontab -
+        # 기존 마커 제거 후 추가 (빈 crontab 에서 grep -v 의 exit 1 을 흡수)
+        cur="$(crontab -l 2>/dev/null | grep -v "$MARKER" || true)"
+        printf '%s\n' "$cur" "$line" | grep -v '^$' | crontab -
         echo "등록 완료:"
         echo "  schedule : $CRON"
         echo "  threads  : $THREADS"
@@ -59,7 +60,8 @@ case "$ACTION" in
         echo "확인: crontab -l | grep HECATOMB"
         ;;
     remove)
-        crontab -l 2>/dev/null | grep -v "$MARKER" | crontab - || true
+        cur="$(crontab -l 2>/dev/null | grep -v "$MARKER" || true)"
+        printf '%s\n' "$cur" | grep -v '^$' | crontab - 2>/dev/null || crontab -r 2>/dev/null || true
         echo "자동 업데이트 cron 제거 완료"
         ;;
     status)

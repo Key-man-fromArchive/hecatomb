@@ -27,6 +27,9 @@ THREADS="${THREADS:-8}"
 OUTDIR="${OUTDIR:-$(pwd)/virus_secondary_nt}"
 WORKDIR="${WORKDIR:-$(pwd)/work_secondary_nt}"
 MIN_SEQ_ID="${MIN_SEQ_ID:-1.0}"; COV="${COV:-1.0}"; COV_MODE="${COV_MODE:-1}"
+# host/dietary genome 은 RefSeq reference 라 중복이 거의 없고, 38GB+ nucleotide
+# linclust 는 매우 무겁다(사실상 hang). 기본적으로 클러스터링을 생략한다.
+SKIP_CLUSTER="${SKIP_CLUSTER:-true}"
 
 # 기본 taxon 목록 (host + 흔한 식이/오염원). TAXA_FILE 로 덮어쓰기 가능.
 DEFAULT_TAXA=(
@@ -47,51 +50,79 @@ fi
 
 # ---------------------------------------------------------------------------
 # 1) 각 taxon 의 reference genome 다운로드 + tid| 헤더 변환
+#    (tagged_all.fna 가 이미 있으면 다운로드 생략 — 재실행 가속)
 # ---------------------------------------------------------------------------
+PARALLEL_NT="${PARALLEL_NT:-3}"
+
+if [[ -s tagged_all.fna ]]; then
+  log "기존 tagged_all.fna 재사용 ($(grep -c '^>' tagged_all.fna) 서열, 다운로드 생략)"
+else
 : > tagged_all.fna
-for taxon in "${TAXA[@]}"; do
-    [[ -z "$taxon" ]] && continue
+# taxon 들은 독립적이므로 병렬 다운로드(동시 PARALLEL_NT 개) + 재시도.
+# 각 taxon 은 part_<safe>.fna 로 출력 후 병합. genome 은 크므로 재시도 필수.
+
+fetch_taxon() {
+    local taxon="$1" i safe fna rep
     safe=$(echo "$taxon" | tr ' /' '__')
-    z="g_${safe}.zip"
-    log "[$taxon] reference genome 다운로드"
-    if datasets download genome taxon "$taxon" --reference --include genome \
-            --filename "$z" 2>/dev/null; then :; else
-        warn "[$taxon] 다운로드 실패 -> 건너뜀"; continue
-    fi
-    rm -rf "dl_$safe"; unzip -q -o "$z" -d "dl_$safe" || { warn "[$taxon] unzip 실패"; continue; }
-    fna=$(find "dl_$safe" -name "*.fna" | head -1)
-    rep=$(find "dl_$safe" -name "*.jsonl" | head -1)
-    [[ -s "$fna" && -s "$rep" ]] || { warn "[$taxon] fna/report 없음"; continue; }
-    dataformat tsv genome --inputfile "$rep" \
-        --fields accession,organism-tax-id 2>/dev/null | tail -n +2 > "map_$safe.tsv" || true
-    # 헤더 tid| 변환 (accession -> taxid). 매핑 없으면 taxon 단일 taxid fallback 생략.
-    awk 'BEGIN{FS="\t"} NR==FNR{tx[$1]=$2; next}
-         /^>/ { acc=$0; sub(/^>/,"",acc); sub(/[ \t].*/,"",acc);
-                t=(acc in tx)?tx[acc]:"";
-                if(t==""){skip=1;next} skip=0;
-                d=$0; sub(/^>[^ \t]+[ \t]*/,"",d);
-                print ">tid|" t "|" acc " " d; next }
-         { if(!skip) print }' "map_$safe.tsv" "$fna" >> tagged_all.fna
-done
+    for i in 1 2 3 4 5; do
+        if datasets download genome taxon "$taxon" --reference --include genome \
+                --no-progressbar --filename "g_${safe}.zip" 2>/dev/null; then
+            if unzip -q -o "g_${safe}.zip" -d "dl_$safe" 2>/dev/null; then
+                fna=$(find "dl_$safe" -name "*.fna" | head -1)
+                rep=$(find "dl_$safe" -name "*.jsonl" | head -1)
+                if [[ -s "$fna" && -s "$rep" ]]; then
+                    # genome report 의 accession 은 assembly(GCF_/GCA_) 라 sequence
+                    # 헤더(NC_/NW_)와 다르다. host genome 은 단일 organism 이므로
+                    # organism-tax-id 하나를 모든 sequence 헤더에 부여한다.
+                    local taxid
+                    taxid=$(dataformat tsv genome --inputfile "$rep" \
+                        --fields organism-tax-id 2>/dev/null | tail -n +2 | head -1)
+                    if [[ -n "$taxid" ]]; then
+                        awk -v t="$taxid" '/^>/{acc=$0;sub(/^>/,"",acc);sub(/[ \t].*/,"",acc);
+                             d=$0;sub(/^>[^ \t]+[ \t]*/,"",d);
+                             print ">tid|"t"|"acc" "d;next}{print}' "$fna" > "part_$safe.fna"
+                    fi
+                fi
+            fi
+            rm -rf "dl_$safe" "g_${safe}.zip"; return 0
+        fi
+        sleep 15
+    done
+    echo "$taxon" >> taxon_failures.txt; return 0
+}
+export -f fetch_taxon
+
+log "taxon 병렬 다운로드 시작 (동시 $PARALLEL_NT, 총 ${#TAXA[@]})"
+rm -f part_*.fna taxon_failures.txt
+printf '%s\n' "${TAXA[@]}" | xargs -P "$PARALLEL_NT" -d '\n' -I{} bash -c 'fetch_taxon "$@"' _ {}
+cat part_*.fna > tagged_all.fna 2>/dev/null
+rm -f part_*.fna
+[[ -s taxon_failures.txt ]] && warn "실패 taxon: $(tr '\n' ',' < taxon_failures.txt)"
+fi   # tagged_all.fna 재사용 분기 끝
 N=$(grep -c '^>' tagged_all.fna || true)
 log "총 태깅 서열 수: $N"
 [[ "$N" -gt 0 ]] || die "태깅된 서열이 없음 (taxon 목록/네트워크 점검)"
 
 # ---------------------------------------------------------------------------
-# 2) mmseqs DB + 100% 클러스터(중복 제거) -> 대표서열
+# 2) mmseqs DB 생성 (host genome 은 중복이 거의 없어 기본적으로 클러스터링 생략)
 # ---------------------------------------------------------------------------
-log "mmseqs createdb (nucleotide)"
-rm -f rawDB rawDB.* rawDB_* cluDB cluDB.* cluDB_*; rm -rf tmp_clu
-mmseqs createdb tagged_all.fna rawDB --dbtype 2
-log "mmseqs linclust (c100)"
-mmseqs linclust rawDB cluDB tmp_clu --min-seq-id "$MIN_SEQ_ID" -c "$COV" \
-    --cov-mode "$COV_MODE" --threads "$THREADS"
-mmseqs createsubdb cluDB rawDB repDB
-mmseqs convert2fasta repDB rep.fasta
 rm -f "$OUTDIR"/sequenceDB "$OUTDIR"/sequenceDB.* "$OUTDIR"/sequenceDB_*
-mmseqs createdb rep.fasta "$OUTDIR/sequenceDB" --dbtype 2
+if [[ "$SKIP_CLUSTER" == "true" ]]; then
+    log "클러스터링 생략 -> tagged_all.fna 직접 createdb (nucleotide)"
+    mmseqs createdb tagged_all.fna "$OUTDIR/sequenceDB" --dbtype 2
+else
+    log "mmseqs createdb (nucleotide)"
+    rm -f rawDB rawDB.* rawDB_* cluDB cluDB.* cluDB_*; rm -rf tmp_clu
+    mmseqs createdb tagged_all.fna rawDB --dbtype 2
+    log "mmseqs linclust (c100)"
+    mmseqs linclust rawDB cluDB tmp_clu --min-seq-id "$MIN_SEQ_ID" -c "$COV" \
+        --cov-mode "$COV_MODE" --threads "$THREADS"
+    mmseqs createsubdb cluDB rawDB repDB
+    mmseqs convert2fasta repDB rep.fasta
+    mmseqs createdb rep.fasta "$OUTDIR/sequenceDB" --dbtype 2
+fi
 CNT=$(mmseqs_seq_count "$OUTDIR/sequenceDB")
-log "대표서열 수: $CNT"
+log "서열 수: $CNT"
 
 # ---------------------------------------------------------------------------
 # 3) source + 빌드정보 + 검증

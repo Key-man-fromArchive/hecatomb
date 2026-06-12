@@ -78,6 +78,7 @@ update_version_summary() {
         local f
         for f in "$root"/*/*/DB_BUILD_INFO.txt "$root"/*/DB_BUILD_INFO.txt; do
             [[ -s "$f" ]] || continue
+            [[ "$f" == *.bak.* ]] && continue   # 백업 디렉토리 제외
             echo "## ${f#$root/}"
             grep -E "^(database|built_date|source|sequences)" "$f" | sed 's/^/  /'
             echo
