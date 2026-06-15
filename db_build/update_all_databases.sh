@@ -101,3 +101,9 @@ done
 log "===== 완료 (시작 $START) ====="
 printf '%s\n' "----- 요약 -----"
 printf '  %s\n' "${SUMMARY[@]}"
+
+# 배치 후 DB 무결성 자동 점검
+if [[ "$DEPLOY" -eq 1 && -x "$HERE/check_databases.sh" ]]; then
+    echo; log "----- 배치 후 DB 점검 -----"
+    bash "$HERE/check_databases.sh" || warn "DB 점검에서 이상 발견 — 위 출력 확인"
+fi

@@ -9,7 +9,8 @@ Hecatomb 의 참조 DB는 원본 저장소에 빌드 스크립트 없이 **미�
 ```
 db_build/
 ├── common.sh                     # 공통 함수(경로탐지/배치/백업/버전기록)
-├── update_all_databases.sh       # 통합 오케스트레이터 (빌드→검증→배치)
+├── update_all_databases.sh       # 통합 오케스트레이터 (빌드→검증→배치→점검)
+├── check_databases.sh            # 배치된 DB 무결성 점검
 ├── setup_schedule.sh             # cron 주기 실행 등록/해제
 ├── virus_primary_aa/             # ✅ 검증·배치 완료
 │   ├── build_virus_primary_aa.sh
@@ -74,6 +75,15 @@ THREADS=24 OUTDIR=/path/out WORKDIR=/path/work \
   virus_primary_aa/build_virus_primary_aa.sh
 virus_primary_aa/validate_roundtrip.sh /path/out/sequenceDB
 ```
+
+### DB 점검 (무결성 확인)
+```bash
+./check_databases.sh           # 4개 DB 의 파일완비/dbtype/서열수/빌드정보 표 출력
+./check_databases.sh --quiet   # 요약만, 이상 시 exit 1 (cron/CI 용)
+```
+- 점검 항목: 필수 파일(aa 13개·nt 8개) 존재, dbtype(aa=aminoacid/nt=nucleotide),
+  index↔lookup 서열 수 일치, `DB_BUILD_INFO.txt` 빌드일·소스
+- `update_all_databases.sh` 는 배치 후 이 점검을 자동 호출한다.
 
 ### 주기적 자동 업데이트 (cron)
 ```bash

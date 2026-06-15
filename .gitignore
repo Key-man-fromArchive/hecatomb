@@ -77,3 +77,14 @@ databases/human_masked/
 clumped/
 QC/
 
+
+# Hecatomb DB build — 대용량 산출물/중간파일 추적 금지 (스크립트만 버전관리)
+db_build/**/work_*/
+db_build/**/out_*/
+db_build/**/*.fna
+db_build/**/*.fasta
+db_build/**/*.gz
+db_build/**/sequenceDB*
+db_build/**/families.txt
+db_build/**/acc2taxid.tsv
+db_build/**/tagged*.fna
